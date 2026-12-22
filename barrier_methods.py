@@ -6,7 +6,7 @@ fit returns (offset, upper weights, lower weights, margin, input interval).
 The input interval is None for robust verification.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Context, Decimal, ROUND_CEILING, ROUND_FLOOR
 from fractions import Fraction as F
 from functools import lru_cache
@@ -25,7 +25,7 @@ from matplotlib.patches import Patch, Rectangle
 # Columns are P_1,...,P_N,Q_1,...,Q_N. The final state is a successor
 # witness for control, and a candidate match in the robust problem.
 
-ALPHA = 1.1
+ALPHA = F(11, 10)
 TIME_MAPS = ("reciprocal", "exponential", "inverse_quadratic", "shifted_reciprocal")
 
 
@@ -33,7 +33,7 @@ TIME_MAPS = ("reciprocal", "exponential", "inverse_quadratic", "shifted_reciproc
 def time_bounds(t, transform):
     """Enclose the value at a last matching time. None denotes an empty set."""
     if t is None:
-        v = F(ALPHA)
+        v = ALPHA
     elif transform == "reciprocal":
         v = F(1, t + 1)
     elif transform == "inverse_quadratic":
@@ -123,31 +123,46 @@ def feature_rows(data, transform):
     return U, L
 
 
+def input_interval(policies, p=(), q=()):
+    """Exact common input box for zero-based upper and lower feature indices."""
+    lower, upper = np.array(INPUT_LOW), np.array(INPUT_HIGH)
+    for k in p:
+        upper = np.minimum(upper, policies[k])
+    for k in q:
+        lower = np.maximum(lower, policies[k])
+    if np.any(lower > upper):
+        return None
+    return lower, upper
+
+
 def input_constraints(data):
     """Admissible support in the single control cell of the traffic example."""
     n = len(data.lo)
     if not data.policies:
         return np.ones(2 * n, bool), [], None
-    pl = np.array([[outward(v, False) for v in u] for u in data.policies])
-    pu = np.array([[outward(v, True) for v in u] for u in data.policies])
-    lower = np.array([outward(v, True) for v in INPUT_LOW])
-    upper = np.array([outward(v, False) for v in INPUT_HIGH])
+    # The exact policies can coincide with the physical limits, e.g. at 1/10.
+    # Use the same rational intersection for singletons, pairs and the final support.
+    policies = data.policies
     falling = np.all(data.hi[:, -1] <= data.lo[:, -2], axis=1)
     rising = np.all(data.lo[:, -1] >= data.hi[:, -2], axis=1)
-    eligible = np.r_[falling & np.all(pl >= lower, axis=1), rising & np.all(pu <= upper, axis=1)]
+    for k in range(n):
+        falling[k] &= input_interval(policies, p=[k]) is not None
+        rising[k] &= input_interval(policies, q=[k]) is not None
     edges = [
         (i, n + j)
-        for i in range(n)
-        for j in range(n)
-        if eligible[i] and eligible[n + j] and np.any(pu[j] > pl[i])
+        for i in np.flatnonzero(falling)
+        for j in np.flatnonzero(rising)
+        if input_interval(policies, [i], [j]) is None
     ]
-    return eligible, edges, (pl, pu, lower, upper)
+    return np.r_[falling, rising], edges, policies
 
 
-def fit(data, transform="reciprocal"):
+def fit(data, transform="reciprocal", *, timings=None):
     """Normalized LP or support MILP with rational evaluation of the resulting margin."""
+    start = perf_counter()
     U, L = feature_rows(data, transform)
-    allowed, edges, policy = input_constraints(data)
+    allowed, edges, policies = input_constraints(data)
+    prepared = perf_counter()
     m = len(allowed)
     w = cp.Variable(m, nonneg=True)
     a, rho = cp.Variable(), cp.Variable()
@@ -169,6 +184,7 @@ def fit(data, transform="reciprocal"):
     if weights.sum() <= 0:
         raise ArithmeticError("Empty support")
     weights /= weights.sum()
+    solved = perf_counter()
     # Center the offset, then evaluate signs using rational enclosures.
     a = -float(np.max(U.astype(float) @ weights) + np.min(L.astype(float) @ weights)) / 2
     margin = min(-max(F(a) + U @ fractions(weights)), min(F(a) + L @ fractions(weights)))
@@ -176,16 +192,30 @@ def fit(data, transform="reciprocal"):
         raise ArithmeticError("The computed weights give no positive certified margin")
     b, c = np.split(weights, 2)
     interval = None
-    if policy is not None:
-        pl, pu, lower, upper = policy
-        if np.any(b > 0):
-            upper = np.minimum(upper, pl[b > 0].min(axis=0))
-        if np.any(c > 0):
-            lower = np.maximum(lower, pu[c > 0].max(axis=0))
-        if np.any(lower > upper):
+    if policies is not None:
+        interval = input_interval(policies, np.flatnonzero(b), np.flatnonzero(c))
+        if interval is None:
             raise ArithmeticError("No common physical input")
-        interval = (lower, upper)
+    if timings is not None:
+        timings.update(features_ms=1000 * (prepared - start), solve_ms=1000 * (solved - prepared),
+                       check_ms=1000 * (perf_counter() - solved))
     return a, b, c, float(margin), interval
+
+
+def check_witness(data, offset, weights, rho):
+    """Check the rational coefficients printed in the paper on every specification box."""
+    U, L = feature_rows(data, "reciprocal")
+    w = fractions(weights)
+    allowed, _, policies = input_constraints(data)
+    if min(w) < 0 or sum(w) != 1 or np.any(w[~allowed]):
+        raise ArithmeticError("Invalid support or normalization")
+    if policies:
+        p, q = np.split(w, 2)
+        if input_interval(policies, np.flatnonzero(p), np.flatnonzero(q)) is None:
+            raise ArithmeticError("Incompatible active features")
+    if rho <= 0 or max(offset + U @ w) != -rho or min(offset + L @ w) != rho:
+        raise ArithmeticError("The exact margin differs from the proposed value")
+    print(f"Exact margin {rho} on {len(U) + len(L)} specification boxes")
 
 
 # 2. Example 1 — disturbed ten-species population model
@@ -439,7 +469,7 @@ def traffic(dimension=2, horizon=80, upper_only=False):
     return Records(
         enclosure(False),
         enclosure(True),
-        (F(1), F(9)),
+        (LOW if upper_only else F(1), F(9)),
         initial_box(dimension),
         unsafe,
         policies=POLICIES,
@@ -571,7 +601,7 @@ def rectangles(data, solution, transform="reciprocal"):
     a, b, c = F(a), F(b[2]), F(c[3])
     upper, lower = data.exact[2:]
     values = [time_bounds(t, transform) for t in range(data.horizon)]
-    if min(a + b * F(ALPHA) + c * values[-1][0], a + c * F(ALPHA) + b * values[-1][0]) <= 0:
+    if min(a + b * ALPHA + c * values[-1][0], a + c * ALPHA + b * values[-1][0]) <= 0:
         raise ValueError("Empty matches can contribute to the sublevel")
     boxes = []
     # As the lower record increases, the first feasible base gives the
@@ -605,8 +635,8 @@ def traffic_comparison(data, solution, boxes):
         lo = tuple(x - RADIUS for x in center)
         hi = tuple(x + RADIUS for x in center)
         hp, lq = (hi, lo) if k < 2 else (lo, hi)
-        p = min((F(1, t + 1) for t, x in enumerate(upper[:-1]) if _le(hp, x)), default=F(ALPHA))
-        q = min((F(1, t + 1) for t, x in enumerate(lower[:-1]) if _le(x, lq)), default=F(ALPHA))
+        p = min((F(1, t + 1) for t, x in enumerate(upper[:-1]) if _le(hp, x)), default=ALPHA)
+        q = min((F(1, t + 1) for t, x in enumerate(lower[:-1]) if _le(x, lq)), default=ALPHA)
         slacks.append(float(F(a) + F(b[2]) * p + F(c[3]) * q))
     print(
         "Added squares (two initial upper bounds and one unsafe lower bound):",
@@ -623,7 +653,43 @@ def traffic_comparison(data, solution, boxes):
     )
 
 
-# 5. Upper-limit benchmark (Table II)
+# 5. Upper limits only (R3:7 and Table II)
+
+
+def one_step_comparison():
+    """Compare the Saoud–Arcak return test and C-SpOP on traffic record 3."""
+    full = traffic(upper_only=True)
+    # Preserve the specification, policy and enclosures, but pass only h and h' to fit.
+    short = replace(
+        full, lo=full.lo[2:3, :2], hi=full.hi[2:3, :2],
+        policies=(full.policies[2],), exact=(full.exact[2][:2],),
+    )
+    h, successor = short.exact[0]
+    floor, ceiling = short.safe
+    if not (_le(successor, h) and max(h) < ceiling and _le(short.initial[0, 1], h)):
+        raise ArithmeticError("The one-step return or the specification failed")
+    print(f"Record 3: {tuple(map(float, h))} -> {tuple(map(float, successor))}")
+    safe_area = (ceiling - floor) ** 2
+    box = ((floor, floor), h)
+    sa_area = union_area([box])
+    print(f"Saoud–Arcak: 1 transition, area {float(sa_area):.4f} ({float(sa_area/safe_area):.2%})")
+    for data, k in ((short, 0), (full, 2)):
+        a, b, c, margin, _ = fit(data)
+        if b[k] != 1 or np.any(c) or F(a) + ALPHA <= 0:
+            raise ArithmeticError("Expected only the upper feature of record 3")
+        # The sublevel of this single feature is a union of lower boxes.
+        boxes = [
+            ((floor, floor), x)
+            for t, x in enumerate(data.exact[k][:-1])
+            if F(a) + F(1, t + 1) <= 0
+        ]
+        if data is short and boxes != [box]:
+            raise ArithmeticError("The one-step certificates differ")
+        area = union_area(boxes)
+        print(f"C-SpOP T={data.horizon}: {len(data.lo) * data.horizon} transition(s), "
+              f"a={a:.2f}, margin {margin:.2f}, area {float(area):.4f} ({float(area/safe_area):.2%})")
+
+
 # One-step specialization of Alavi, Zamani and Jafarpour, arXiv:2611.11119v1,
 # Algorithm 1, equations (17)-(19), with adaptive cover refinement (Algorithm 4).
 
@@ -667,12 +733,18 @@ class Queries:
     def __init__(self, budget):
         self.budget = budget
         self.count = 0
+        self.training_query_seconds = 0.0
 
     def __call__(self, phase, x, u):
         if self.count >= self.budget:
             raise RuntimeError("Transition budget exhausted")
         self.count += 1
-        return traffic_step_exact(x, u) if phase == "check" else traffic_step(x, u)
+        if phase == "check":
+            return traffic_step_exact(x, u)
+        start = perf_counter()
+        y = traffic_step(x, u)
+        self.training_query_seconds += perf_counter() - start
+        return y
 
 
 def loss_gradient(theta, oracle, cells=CELLS):
@@ -785,34 +857,48 @@ def neural_certificate(theta, oracle, cover=CELLS):
     return GAMMA < DELTA < ETA and min(init, *unsafe, *slacks) >= 0
 
 
-def upper_trial(method, seed):
+def upper_trial(method, seed, *, timings=None):
+    start = perf_counter()
     if method == "records":
         data = traffic(upper_only=True)
-        result = fit(data)
+        generated = perf_counter()
+        result = fit(data, timings=timings)
+        if timings is not None:
+            timings.update(data_ms=1000 * (generated - start),
+                           fit_ms=timings.pop("features_ms") + timings.pop("solve_ms"),
+                           total_ms=1000 * (perf_counter() - start))
         return result[3] > 0, len(data.lo) * data.horizon
     oracle = Queries(method)
     theta, converged, cover = train(seed, oracle)
+    trained = perf_counter()
     feasible = neural_certificate(theta, oracle, cover)
+    if timings is not None:
+        end = perf_counter()
+        timings.update(data_ms=1000 * oracle.training_query_seconds,
+                       fit_ms=1000 * (trained - start - oracle.training_query_seconds),
+                       check_ms=1000 * (end - trained), total_ms=1000 * (end - start))
     return converged and feasible, oracle.count
 
 
 def upper_comparison():
     """Compare the fixed traffic records to ten seeds per simulator budget."""
-    print("Table II — upper limits only, ten trials")
+    print("Table II — ten identical record fits and ten training seeds per query cap")
     for method in ("records", 320, 3200):
         upper_trial(method, 100)
-        successes, calls, times = 0, [], []
+        passed_seeds, calls, times = [], [], []
         for seed in range(10):
-            start = perf_counter()
-            passed, n = upper_trial(method, seed)
-            times.append(1000 * (perf_counter() - start))
-            successes += int(passed)
+            row = {}
+            passed, n = upper_trial(method, seed, timings=row)
+            times.append(row)
+            if passed:
+                passed_seeds.append(seed)
             calls.append(n)
         count = str(min(calls)) if min(calls) == max(calls) else f"{min(calls)}–{max(calls)}"
-        label = "C-SpOP" if method == "records" else f"Neural (cap {method})"
-        print(
-            f"{label}: {successes}/10 certified, {count} transitions, " f"median {median(times):.2f} ms"
-        )
+        label = "C-SpOP" if method == "records" else f"Neural K=1 (cap {method})"
+        print(f"{label}: {len(passed_seeds)}/10 certified, {count} transitions")
+        print_timings(times)
+        if method != "records":
+            print("  Certified seeds and query counts:", [(s, calls[s]) for s in passed_seeds])
 
 
 # 6. Manuscript figures
@@ -930,26 +1016,55 @@ def describe(label, solution):
     print("  b =", np.array2string(b, precision=10))
     print("  c =", np.array2string(c, precision=10))
     if interval is not None:
-        print("  input bounds:", interval[0], "to", interval[1])
+        print("  input bounds:", interval[0].astype(float), "to", interval[1].astype(float))
 
 
-def benchmark(fn):
-    """Return the median time in ms for ten calls following one warm-up."""
+def print_timings(rows):
+    print("  Medians (ms):", ", ".join(
+        f"{key[:-3]} {median(r[key] for r in rows):.3f}" for key in rows[0]
+    ))
+    if "total_ms" in rows[0]:
+        totals = [r["total_ms"] for r in rows]
+        print(f"  Total range: {min(totals):.2f}–{max(totals):.2f} ms")
+
+
+def pipeline_trial(generate):
+    """Time the complete in-memory pipeline, excluding rendering and area calculations."""
+    start = perf_counter()
+    data = generate()
+    row = {"data_ms": 1000 * (perf_counter() - start)}
+    fit(data, timings=row)
+    row["total_ms"] = 1000 * (perf_counter() - start)
+    return row
+
+
+def timed_call(fn):
+    start = perf_counter()
     fn()
-    times = []
-    for _ in range(10):
-        start = perf_counter()
-        fn()
-        times.append(1000 * (perf_counter() - start))
-    return median(times)
+    return {"total_ms": 1000 * (perf_counter() - start)}
 
 
-def endpoint_timings(data, indices, generate):
-    """Measure the fixed witness, the endpoint search and the in-memory fit separately."""
-    fixed_ms = benchmark(lambda: endpoints(data, *indices))
-    search_ms = benchmark(lambda: search(data))
-    fit_ms = benchmark(lambda: fit(generate()))
-    print("Median time over 10 runs after one warm-up")
-    print(f"  Fixed endpoints      {fixed_ms:9.3f} ms")
-    print(f"  Endpoint search      {search_ms:9.3f} ms")
-    print(f"  Generate and fit     {fit_ms:9.3f} ms")
+def trial_rows(fn):
+    """One unreported warm-up followed by ten timed runs."""
+    fn()
+    return [fn() for _ in range(10)]
+
+
+def example_timings(data, indices, generate):
+    """Table I and time-map measurements. Each task has its own warm-up."""
+    for label, task in [
+        ("Fixed endpoints", lambda: timed_call(lambda: endpoints(data, *indices))),
+        ("Endpoint search", lambda: timed_call(lambda: search(data))),
+        ("Generate and fit", lambda: pipeline_trial(generate)),
+    ]:
+        print(label)
+        print_timings(trial_rows(task))
+
+    def measure_map(name):
+        row = {}
+        fit(data, name, timings=row)
+        return row
+
+    for name in TIME_MAPS:
+        print(name, "(fixed records)")
+        print_timings(trial_rows(lambda: measure_map(name)))
